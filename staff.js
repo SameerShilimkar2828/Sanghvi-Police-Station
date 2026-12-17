@@ -1,179 +1,215 @@
-'use strict';
-// STAFF API: every route requires an authenticated police user (staff or admin). BNS lives only here.
-const express = require('express');
-const multer = require('multer');
-const { db, audit } = require('../db');
-const C = require('../constants');
-const { requireAuth } = require('../auth');
-const { bad, str, complaintFields } = require('../validate');
-const { createComplaint } = require('../complaints');
+// Police staff / admin screens: login, change password, dashboard, complaint detail, register new complaint.
+import { t } from './i18n.js';
+import { api, esc, $, $$, field, opt, fmtDate, session, toast, errText, showFormError, clearErrors, busy, openModal, nowLocalInput, keep } from './core.js';
+import { detailFields, wireFiles } from './public.js';
 
-const r = express.Router();
-r.use(requireAuth(['staff', 'admin']));
-const upload = multer({ storage: multer.memoryStorage(), limits: { files: C.MAX_FILES, fileSize: C.MAX_FILE_BYTES } });
-
-const DEV = { '०': '0', '१': '1', '२': '2', '३': '3', '४': '4', '५': '5', '६': '6', '७': '7', '८': '8', '९': '9' };
-const asciiDigits = (s) => s.replace(/[०-९]/g, (d) => DEV[d]);
-const likeEsc = (s) => s.replace(/[\\%_]/g, (m) => '\\' + m);
-
-r.get('/meta', (req, res) => res.json({
-  statuses: C.STATUSES, categories: [...C.PUBLIC_CATEGORIES, ...C.CRIMINAL_CATEGORIES], criminal_categories: C.CRIMINAL_CATEGORIES,
-  localities: C.LOCALITIES, max_files: C.MAX_FILES, max_file_mb: C.MAX_FILE_BYTES / 1048576,
-  officers: db.prepare('SELECT id, full_name, rank, badge_no FROM users WHERE active=1 ORDER BY full_name').all(),
-}));
-
-// ---- BNS section lookup (role-gated) ----
-const bnsOut = (b) => ({ section: b.section, title_en: b.title_en, title_mr: b.title_mr, title_hi: b.title_hi, is_offence: !!b.is_offence, cognizable: b.cognizable, bailable: b.bailable, pun: b.pun });
-r.get('/bns', (req, res) => {
-  const q = asciiDigits(str(req.query.q)).slice(0, 60);
-  const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
-  let rows;
-  if (!q) rows = db.prepare('SELECT * FROM bns_sections ORDER BY sort_no LIMIT ?').all(limit);
-  else if (/^\d+(\(\w+\))*$/.test(q)) {
-    const base = q.replace(/\(.*$/, '');
-    // Number search: exact match first, then sections that start with / contain the typed digits.
-    rows = db.prepare(`SELECT * FROM bns_sections WHERE section LIKE ? ESCAPE '\\' ORDER BY (section = ?) DESC, (section LIKE ? ESCAPE '\\') DESC, sort_no LIMIT ?`)
-      .all(`%${likeEsc(base)}%`, base, `${likeEsc(base)}%`, limit);
-  } else {
-    const like = `%${likeEsc(q)}%`;
-    rows = db.prepare(`SELECT * FROM bns_sections WHERE title_en LIKE ? ESCAPE '\\' OR title_mr LIKE ? ESCAPE '\\' OR title_hi LIKE ? ESCAPE '\\' ORDER BY sort_no LIMIT ?`)
-      .all(like, like, like, limit);
-  }
-  res.json({ results: rows.map(bnsOut) });
-});
-r.get('/bns/:section', (req, res) => {
-  const b = db.prepare('SELECT * FROM bns_sections WHERE section=?').get(req.params.section);
-  if (!b) return res.status(404).json({ error: 'NOT_FOUND' });
-  res.json(bnsOut(b));
-});
-
-// ---- Stats ----
-r.get('/stats', (req, res) => {
-  const one = (sql, ...a) => db.prepare(sql).get(...a).n;
-  const byStatus = Object.fromEntries(db.prepare('SELECT status, COUNT(*) n FROM complaints GROUP BY status').all().map((x) => [x.status, x.n]));
-  res.json({
-    total: one('SELECT COUNT(*) n FROM complaints'),
-    today: one("SELECT COUNT(*) n FROM complaints WHERE date(created_at)=date('now')"),
-    week: one("SELECT COUNT(*) n FROM complaints WHERE created_at>=datetime('now','-7 days')"),
-    open: one("SELECT COUNT(*) n FROM complaints WHERE status NOT IN ('CLOSED','REJECTED','CHARGESHEETED')"),
-    unassigned: one("SELECT COUNT(*) n FROM complaints WHERE assigned_to IS NULL AND status NOT IN ('CLOSED','REJECTED')"),
-    public_new: one("SELECT COUNT(*) n FROM complaints WHERE source='public' AND status='RECEIVED'"),
-    by_status: byStatus,
+export function loginScreen(root) {
+  root.innerHTML = `<a class="back" href="#/">← ${esc(t('common.back'))}</a>
+    <h1 class="page-title">${esc(t('login.title'))}</h1><p class="lead">${esc(t('login.lead'))}</p>
+    <form class="card" id="lform" novalidate>
+      ${field('username', 'login.username', `<input id="username" autocapitalize="none" autocomplete="username" required>`, { required: true })}
+      ${field('password', 'login.password', `<input id="password" type="password" autocomplete="current-password" required>`, { required: true })}
+      <button class="btn big primary" type="submit">${esc(t('login.submit'))}</button>
+      <p class="notice">${esc(t('login.no_register'))}</p></form>`;
+  $('#lform', root).addEventListener('submit', async (ev) => {
+    ev.preventDefault(); const form = ev.currentTarget; clearErrors(form);
+    const btn = $('button', form); busy(btn, true);
+    try {
+      const r = await api('/auth/login', { method: 'POST', auth: false, body: { username: $('#username', form).value, password: $('#password', form).value } });
+      session.set(r.token, r.user);
+      location.hash = r.user.must_change_password ? '#/password' : '#/dash';
+    } catch (e) { showFormError(form, e); }
+    busy(btn, false);
   });
-});
-
-// ---- Complaints ----
-const SELECT = `SELECT c.*, b.title_en b_en, b.title_mr b_mr, b.title_hi b_hi, b.is_offence b_off,
-  u.full_name officer_name, u.rank officer_rank, cu.full_name created_by_name
-  FROM complaints c LEFT JOIN bns_sections b ON b.section=c.bns_section
-  LEFT JOIN users u ON u.id=c.assigned_to LEFT JOIN users cu ON cu.id=c.created_by`;
-
-r.get('/complaints', (req, res) => {
-  const w = [], a = [];
-  const q = asciiDigits(str(req.query.q)).slice(0, 80);
-  if (q) {
-    const like = `%${likeEsc(q)}%`;
-    w.push(`(c.reference LIKE ? ESCAPE '\\' OR c.complainant_name LIKE ? ESCAPE '\\' OR c.mobile LIKE ? ESCAPE '\\' OR c.description LIKE ? ESCAPE '\\'
-      OR c.incident_place LIKE ? ESCAPE '\\' OR c.fir_no LIKE ? ESCAPE '\\' OR c.bns_section = ?)`);
-    a.push(like, like, like, like, like, like, q);
-  }
-  for (const [k, col] of [['status', 'c.status'], ['category', 'c.category'], ['source', 'c.source'], ['record_type', 'c.record_type'], ['bns', 'c.bns_section']]) {
-    const v = str(req.query[k]); if (v) { w.push(`${col} = ?`); a.push(v); }
-  }
-  if (str(req.query.assigned) === 'none') w.push('c.assigned_to IS NULL');
-  else if (str(req.query.assigned) === 'me') { w.push('c.assigned_to = ?'); a.push(req.user.id); }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str(req.query.from))) { w.push('date(c.created_at) >= ?'); a.push(req.query.from); }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str(req.query.to))) { w.push('date(c.created_at) <= ?'); a.push(req.query.to); }
-  const where = w.length ? 'WHERE ' + w.join(' AND ') : '';
-  const page = Math.max(parseInt(req.query.page, 10) || 1, 1), size = Math.min(parseInt(req.query.size, 10) || 15, 50);
-  const total = db.prepare(`SELECT COUNT(*) n FROM complaints c ${where}`).get(...a).n;
-  const items = db.prepare(`${SELECT} ${where} ORDER BY c.id DESC LIMIT ? OFFSET ?`).all(...a, size, (page - 1) * size)
-    .map(({ description, ...c }) => ({ ...c, description: description.slice(0, 160) }));
-  res.json({ items, total, page, size });
-});
-
-r.get('/complaints/:id', (req, res) => {
-  const c = db.prepare(`${SELECT} WHERE c.id=?`).get(req.params.id);
-  if (!c) return res.status(404).json({ error: 'NOT_FOUND' });
-  const updates = db.prepare(`SELECT up.*, u.full_name user_name, u.rank user_rank FROM complaint_updates up LEFT JOIN users u ON u.id=up.user_id WHERE complaint_id=? ORDER BY up.id DESC`).all(c.id);
-  const attachments = db.prepare('SELECT id, filename, mime, size FROM attachments WHERE complaint_id=?').all(c.id);
-  res.json({ complaint: c, updates, attachments });
-});
-
-function bnsChecked(sec) {
-  const s = str(sec); if (!s) return null;
-  if (!db.prepare('SELECT 1 FROM bns_sections WHERE section=?').get(s)) throw bad('BNS_INVALID');
-  return s;
-}
-function firFields(b, out) {
-  out.fir_no = str(b.fir_no) || null;
-  if (out.fir_no && out.fir_no.length > 30) throw bad('TOO_LONG', { field: 'fir_no' });
-  out.fir_year = b.fir_year ? parseInt(b.fir_year, 10) : null;
-  if (out.fir_year !== null && !(out.fir_year >= 1950 && out.fir_year <= new Date().getFullYear())) throw bad('FIR_YEAR_INVALID');
 }
 
-r.post('/complaints', upload.array('files', C.MAX_FILES), (req, res) => {
-  const b = req.body || {};
-  const f = complaintFields(b, { staff: true });
-  f.bns_section = bnsChecked(b.bns_section);
-  if (C.CRIMINAL_CATEGORIES.includes(f.category) && !f.bns_section) throw bad('BNS_REQUIRED');
-  firFields(b, f);
-  const record_type = b.record_type === 'crime_record' ? 'crime_record' : 'complaint';
-  if (record_type === 'crime_record' && !f.fir_no) throw bad('FIR_REQUIRED');
-  let assigned_to = null;
-  if (b.assigned_to) {
-    assigned_to = parseInt(b.assigned_to, 10);
-    if (!db.prepare('SELECT 1 FROM users WHERE id=? AND active=1').get(assigned_to)) throw bad('OFFICER_INVALID');
-  }
-  const lang = ['en', 'mr', 'hi'].includes(b.lang) ? b.lang : null;
-  const status = record_type === 'crime_record' ? 'REGISTERED' : 'RECEIVED';
-  const out = createComplaint(f, { source: 'staff', record_type, status, assigned_to, created_by: req.user.id, lang }, req.files);
-  audit(req.user, 'COMPLAINT_CREATED', `${out.reference} ${f.bns_section ? 'BNS ' + f.bns_section : ''}`, req.ip);
-  res.status(201).json(out);
-});
+export function passwordScreen(root) {
+  const forced = session.user?.must_change_password;
+  root.innerHTML = `${forced ? '' : `<a class="back" href="#/dash">← ${esc(t('common.back'))}</a>`}
+    <h1 class="page-title">${esc(t('pw.title'))}</h1>${forced ? `<div class="banner info">${esc(t('pw.forced'))}</div>` : ''}
+    <form class="card" id="pform" novalidate>
+      ${field('cur', 'pw.current', `<input id="cur" type="password" autocomplete="current-password" required>`, { required: true })}
+      ${field('new1', 'pw.new', `<input id="new1" type="password" autocomplete="new-password" required>`, { required: true, help: 'pw.rules' })}
+      ${field('new2', 'pw.confirm', `<input id="new2" type="password" autocomplete="new-password" required>`, { required: true })}
+      <button class="btn big primary" type="submit">${esc(t('common.save'))}</button></form>`;
+  $('#pform', root).addEventListener('submit', async (ev) => {
+    ev.preventDefault(); const form = ev.currentTarget; clearErrors(form);
+    if ($('#new1', form).value !== $('#new2', form).value) { const f = $('#f-new2', form); f.classList.add('has-err'); $('.ferr', f).textContent = t('err.PASSWORD_MISMATCH'); return; }
+    const btn = $('button', form); busy(btn, true);
+    try {
+      await api('/auth/change-password', { method: 'POST', body: { current_password: $('#cur', form).value, new_password: $('#new1', form).value } });
+      const me = await api('/auth/me'); session.setUser(me.user);
+      toast(t('common.saved')); location.hash = '#/dash';
+    } catch (e) { showFormError(form, e); }
+    busy(btn, false);
+  });
+}
 
-r.patch('/complaints/:id', (req, res) => {
-  const c = db.prepare('SELECT * FROM complaints WHERE id=?').get(req.params.id);
-  if (!c) return res.status(404).json({ error: 'NOT_FOUND' });
-  const b = req.body || {};
-  const set = {}, notes = [];
-  if ('status' in b) { if (!C.STATUSES.includes(b.status)) throw bad('STATUS_INVALID'); set.status = b.status; }
-  if ('category' in b) {
-    if (![...C.PUBLIC_CATEGORIES, ...C.CRIMINAL_CATEGORIES].includes(b.category)) throw bad('CATEGORY_INVALID'); set.category = b.category;
-  }
-  if ('bns_section' in b) set.bns_section = bnsChecked(b.bns_section);
-  if ('assigned_to' in b) {
-    if (b.assigned_to === null || b.assigned_to === '') set.assigned_to = null;
-    else {
-      const id = parseInt(b.assigned_to, 10);
-      if (!db.prepare('SELECT 1 FROM users WHERE id=? AND active=1').get(id)) throw bad('OFFICER_INVALID');
-      set.assigned_to = id;
-    }
-  }
-  if ('fir_no' in b || 'fir_year' in b) { const t = {}; firFields(b, t); set.fir_no = t.fir_no; set.fir_year = t.fir_year; }
-  const finalCat = set.category ?? c.category, finalBns = 'bns_section' in set ? set.bns_section : c.bns_section;
-  if (C.CRIMINAL_CATEGORIES.includes(finalCat) && !finalBns) throw bad('BNS_REQUIRED');
-  const note = str(b.note); if (note.length > 1000) throw bad('TOO_LONG', { field: 'note' });
-  if (!Object.keys(set).length && !note) throw bad('NOTHING_TO_UPDATE');
-  db.transaction(() => {
-    if (Object.keys(set).length) {
-      const cols = Object.keys(set).map((k) => `${k}=@${k}`).join(',');
-      db.prepare(`UPDATE complaints SET ${cols}, updated_at=datetime('now') WHERE id=@id`).run({ ...set, id: c.id });
-    }
-    const statusChanged = set.status && set.status !== c.status;
-    if (statusChanged || note) {
-      db.prepare('INSERT INTO complaint_updates(complaint_id,user_id,status,note,public_visible) VALUES(?,?,?,?,?)')
-        .run(c.id, req.user.id, statusChanged ? set.status : null, note || null, b.public_note ? 1 : (statusChanged ? 1 : 0));
-    }
-  })();
-  audit(req.user, 'COMPLAINT_UPDATED', `${c.reference} ${Object.keys(set).join(',')}`, req.ip);
-  res.json({ ok: true });
-});
+const STATUS_FILTERS = ['RECEIVED', 'VERIFICATION', 'REGISTERED', 'INVESTIGATION', 'CHARGESHEETED', 'CLOSED', 'REJECTED'];
+let dashState = { q: '', status: '', category: '', source: '', record_type: '', assigned: '', page: 1 };
 
-r.get('/attachments/:id', (req, res) => {
-  const a = db.prepare('SELECT * FROM attachments WHERE id=?').get(req.params.id);
-  if (!a) return res.status(404).json({ error: 'NOT_FOUND' });
-  res.set({ 'Content-Type': a.mime, 'Content-Disposition': `inline; filename="${a.filename.replace(/"/g, '')}"`, 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'", 'Cache-Control': 'private, no-store' });
-  res.send(a.data);
-});
-module.exports = r;
+export async function dashboard(root, me) {
+  const meta = await api('/staff/meta');
+  const stats = await api('/staff/stats');
+  root.innerHTML = `
+    <div class="row between wrap"><h1 class="page-title">${esc(t('dash.title'))}</h1>
+      <div class="row gap wrap"><a class="btn primary" href="#/new">+ ${esc(t('dash.new'))}</a>${me.access_role === 'admin' ? `<a class="btn outline" href="#/admin">👮 ${esc(t('admin.title'))}</a>` : ''}</div></div>
+    <p class="muted">${esc(t('dash.hello'))}, <strong>${esc(me.full_name)}</strong> · ${esc(t('rank.' + me.rank))}</p>
+    <div class="tiles">
+      ${[['total', 'dash.total', ''], ['today', 'dash.today', ''], ['open', 'dash.open', 'open'], ['public_new', 'dash.public_new', 'pub'], ['unassigned', 'dash.unassigned', 'unas']]
+        .map(([k, l, f]) => `<button class="tile" data-tile="${f}"><span class="n">${stats[k]}</span><span>${esc(t(l))}</span></button>`).join('')}
+    </div>
+    <section class="card filters">
+      <div class="field"><label for="q" class="sr">${esc(t('dash.search'))}</label><input id="q" type="search" placeholder="${esc(t('dash.search_ph'))}" value="${esc(dashState.q)}"></div>
+      <div class="grid2">
+        <select id="f-status" aria-label="${esc(t('f.status'))}"><option value="">${esc(t('f.status'))}: ${esc(t('common.all'))}</option>${STATUS_FILTERS.map((s) => opt(s, t('status.' + s), dashState.status)).join('')}</select>
+        <select id="f-category" aria-label="${esc(t('f.category'))}"><option value="">${esc(t('f.category'))}: ${esc(t('common.all'))}</option>${meta.categories.map((c) => opt(c, t('cat.' + c), dashState.category)).join('')}</select>
+        <select id="f-source" aria-label="${esc(t('dash.source'))}"><option value="">${esc(t('dash.source'))}: ${esc(t('common.all'))}</option>${opt('public', t('dash.src_public'), dashState.source)}${opt('staff', t('dash.src_staff'), dashState.source)}</select>
+        <select id="f-type" aria-label="${esc(t('dash.type'))}"><option value="">${esc(t('dash.type'))}: ${esc(t('common.all'))}</option>${opt('complaint', t('dash.type_complaint'), dashState.record_type)}${opt('crime_record', t('dash.type_record'), dashState.record_type)}</select>
+        <select id="f-assigned" aria-label="${esc(t('dash.assigned'))}"><option value="">${esc(t('dash.assigned'))}: ${esc(t('common.all'))}</option>${opt('me', t('dash.assigned_me'), dashState.assigned)}${opt('none', t('dash.assigned_none'), dashState.assigned)}</select>
+        <button class="btn ghost" id="reset">${esc(t('common.reset'))}</button>
+      </div></section>
+    <div id="clist" class="stack"></div><div id="pager" class="row between"></div>`;
+
+  const load = async () => {
+    const p = new URLSearchParams({ ...dashState, size: 10 }); [...p.keys()].forEach((k) => !p.get(k) && p.delete(k));
+    const box = $('#clist', root);
+    try {
+      const r = await api('/staff/complaints?' + p);
+      box.innerHTML = r.items.length ? r.items.map((c) => `<a class="card citem" href="#/c/${c.id}">
+        <div class="row between"><span class="refno sm">${esc(c.reference)}</span><span class="badge st-${esc(c.status)}">${esc(t('status.' + c.status))}</span></div>
+        <div><strong>${esc(c.complainant_name)}</strong> · ${esc(t('cat.' + c.category))}</div>
+        <div class="muted clamp">${esc(c.description)}</div>
+        <div class="chips">${c.bns_section ? `<span class="chip accent">${esc(t('bns.section'))} ${esc(c.bns_section)}</span>` : ''}
+          <span class="chip">${esc(c.source === 'public' ? t('dash.src_public') : t('dash.src_staff'))}</span>
+          ${c.record_type === 'crime_record' ? `<span class="chip">${esc(t('dash.type_record'))}${c.fir_no ? ' ' + esc(c.fir_no) + (c.fir_year ? '/' + c.fir_year : '') : ''}</span>` : ''}
+          ${c.officer_name ? `<span class="chip">👮 ${esc(c.officer_name)}</span>` : ''}
+          <span class="chip">${esc(fmtDate(c.created_at, false))}</span></div></a>`).join('') : `<p class="card center muted">${esc(t('dash.empty'))}</p>`;
+      const pages = Math.max(1, Math.ceil(r.total / r.size));
+      $('#pager', root).innerHTML = `<button class="btn outline" id="prev" ${r.page <= 1 ? 'disabled' : ''}>← ${esc(t('common.prev'))}</button><span>${r.page} / ${pages} · ${r.total}</span><button class="btn outline" id="next" ${r.page >= pages ? 'disabled' : ''}>${esc(t('common.next'))} →</button>`;
+      $('#prev', root).onclick = () => { dashState.page--; load(); };
+      $('#next', root).onclick = () => { dashState.page++; load(); };
+    } catch (e) { box.innerHTML = `<div class="banner err">${esc(errText(e))}</div>`; }
+  };
+  let timer;
+  $('#q', root).addEventListener('input', (e) => { clearTimeout(timer); timer = setTimeout(() => { dashState.q = e.target.value; dashState.page = 1; load(); }, 300); });
+  for (const [id, k] of [['f-status', 'status'], ['f-category', 'category'], ['f-source', 'source'], ['f-type', 'record_type'], ['f-assigned', 'assigned']])
+    $('#' + id, root).addEventListener('change', (e) => { dashState[k] = e.target.value; dashState.page = 1; load(); });
+  $('#reset', root).addEventListener('click', () => { dashState = { q: '', status: '', category: '', source: '', record_type: '', assigned: '', page: 1 }; dashboard(root, me); });
+  $$('[data-tile]', root).forEach((b) => b.addEventListener('click', () => {
+    dashState = { q: '', status: '', category: '', source: '', record_type: '', assigned: '', page: 1 };
+    if (b.dataset.tile === 'pub') { dashState.source = 'public'; dashState.status = 'RECEIVED'; }
+    if (b.dataset.tile === 'unas') dashState.assigned = 'none';
+    dashboard(root, me);
+  }));
+  load();
+}
+
+export async function complaintDetail(root, id, me) {
+  root.innerHTML = `<a class="back" href="#/dash">← ${esc(t('common.back'))}</a><p class="muted">${esc(t('common.loading'))}</p>`;
+  let d, meta;
+  try { [d, meta] = await Promise.all([api('/staff/complaints/' + id), api('/staff/meta')]); } catch (e) { root.innerHTML = `<a class="back" href="#/dash">←</a><div class="banner err">${esc(errText(e))}</div>`; return; }
+  const bns = await import('./bns.js');
+  const c = d.complaint;
+  let bnsSel = c.bns_section ? await api('/staff/bns/' + encodeURIComponent(c.bns_section)) : null;
+  const row = (k, v) => v ? `<div class="kv"><dt>${esc(t(k))}</dt><dd>${v}</dd></div>` : '';
+  root.innerHTML = `<a class="back" href="#/dash">← ${esc(t('common.back'))}</a>
+    <div class="row between wrap"><h1 class="page-title"><span class="refno sm">${esc(c.reference)}</span></h1><span class="badge st-${esc(c.status)}">${esc(t('status.' + c.status))}</span></div>
+    <section class="card"><dl>
+      ${row('f.name', esc(c.complainant_name))}${row('f.mobile', `<a href="tel:${esc(c.mobile)}">${esc(c.mobile)}</a>`)}${row('f.email', esc(c.email))}${row('f.address', esc(c.address))}
+      ${row('f.incident_at', esc(fmtDate(c.incident_at)))}${row('f.incident_place', esc(c.incident_place))}${row('f.locality', c.locality ? esc(t('loc.' + c.locality)) : '')}
+      ${row('f.category', esc(t('cat.' + c.category)))}${row('dash.source', esc(c.source === 'public' ? t('dash.src_public') : t('dash.src_staff')))}
+      ${row('dash.type', esc(c.record_type === 'crime_record' ? t('dash.type_record') : t('dash.type_complaint')))}
+      ${row('f.fir', c.fir_no ? esc(c.fir_no + (c.fir_year ? ' / ' + c.fir_year : '')) : '')}
+      ${row('dash.assigned', c.officer_name ? esc(c.officer_name + ' (' + t('rank.' + c.officer_rank) + ')') : '')}
+      ${row('detail.registered_by', c.created_by_name ? esc(c.created_by_name) : '')}${row('track.registered_on', esc(fmtDate(c.created_at)))}
+    </dl><h3>${esc(t('f.description'))}</h3><p class="pre">${esc(c.description)}</p>
+    ${d.attachments.length ? `<h3>${esc(t('f.attachments'))}</h3><div class="chips" id="atts">${d.attachments.map((a) => `<button class="btn outline sm" data-att="${a.id}" data-mime="${esc(a.mime)}">📎 ${esc(a.filename)}</button>`).join('')}</div>` : ''}</section>
+    <section class="card"><h2>${esc(t('bns.title'))}</h2><div id="bns-box"></div>
+      <div class="row gap wrap"><button class="btn outline" id="bns-change">🔎 ${esc(t('bns.change'))}</button>${bnsSel ? `<button class="btn ghost" id="bns-clear">${esc(t('bns.clear'))}</button>` : ''}</div></section>
+    <form class="card" id="uform" novalidate><h2>${esc(t('detail.update'))}</h2>
+      ${field('status', 'f.status', `<select id="status">${meta.statuses.map((s) => opt(s, t('status.' + s), c.status)).join('')}</select>`)}
+      ${field('assigned_to', 'dash.assigned', `<select id="assigned_to"><option value="">${esc(t('detail.unassigned'))}</option>${meta.officers.map((o) => opt(o.id, `${o.full_name} (${t('rank.' + o.rank)})`, c.assigned_to)).join('')}</select>`)}
+      ${field('fir_no', 'f.fir_no', `<input id="fir_no" maxlength="30" value="${esc(c.fir_no || '')}">`)}${field('fir_year', 'f.fir_year', `<input id="fir_year" inputmode="numeric" maxlength="4" value="${esc(c.fir_year || '')}">`)}
+      ${field('note', 'detail.note', `<textarea id="note" rows="3" maxlength="1000"></textarea>`)}
+      <label class="check"><input type="checkbox" id="public_note"><span>${esc(t('detail.public_note'))}</span></label>
+      <button class="btn primary big" type="submit">${esc(t('common.save'))}</button></form>
+    <section class="card"><h2>${esc(t('detail.history'))}</h2><ol class="timeline">${d.updates.map((u) => `<li><div class="tl-h">${u.status ? `<span class="badge st-${esc(u.status)}">${esc(t('status.' + u.status))}</span>` : ''} <small>${esc(fmtDate(u.created_at))}${u.user_name ? ' · ' + esc(u.user_name) : ''}${u.public_visible ? ' · 👁 ' + esc(t('detail.visible')) : ''}</small></div>${u.note ? `<div>${esc(u.note)}</div>` : ''}</li>`).join('')}</ol></section>`;
+
+  const drawBns = () => {
+    $('#bns-box', root).innerHTML = bnsSel ? `${bns.chipHtml(bnsSel)}${bns.detailHtml(bnsSel)}` : `<p class="muted">${esc(t('bns.none_assigned'))}</p>`;
+    $('#bns-clear', root)?.addEventListener('click', async () => {
+      try { await api('/staff/complaints/' + id, { method: 'PATCH', body: { bns_section: '' } }); toast(t('common.saved')); complaintDetail(root, id, me); } catch (e) { toast(errText(e), 'err'); }
+    });
+  };
+  drawBns();
+  $('#bns-change', root).addEventListener('click', () => bns.openBnsLookup({ onSelect: async (b) => {
+    try { await api('/staff/complaints/' + id, { method: 'PATCH', body: { bns_section: b.section } }); toast(t('common.saved')); complaintDetail(root, id, me); } catch (e) { toast(errText(e), 'err'); }
+  } }));
+  $$('[data-att]', root).forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/staff/attachments/' + b.dataset.att, { headers: { Authorization: 'Bearer ' + session.token } });
+      if (!res.ok) throw new Error(); window.open(URL.createObjectURL(await res.blob()), '_blank', 'noopener');
+    } catch { toast(t('err.SERVER_ERROR'), 'err'); }
+  }));
+  $('#uform', root).addEventListener('submit', async (ev) => {
+    ev.preventDefault(); const form = ev.currentTarget; clearErrors(form);
+    const body = { status: $('#status', form).value, assigned_to: $('#assigned_to', form).value || null, fir_no: $('#fir_no', form).value, fir_year: $('#fir_year', form).value, note: $('#note', form).value, public_note: $('#public_note', form).checked };
+    const btn = $('button[type=submit]', form); busy(btn, true);
+    try { await api('/staff/complaints/' + id, { method: 'PATCH', body }); toast(t('common.saved')); complaintDetail(root, id, me); }
+    catch (e) { showFormError(form, e); busy(btn, false); }
+  });
+}
+
+export async function newComplaint(root, me) {
+  const meta = await api('/staff/meta');
+  const bns = await import('./bns.js');
+  const general = meta.categories.filter((c) => !meta.criminal_categories.includes(c));
+  let chosen = keep.on ? keep.bns : null; keep.bns = chosen;
+  root.innerHTML = `<a class="back" href="#/dash">← ${esc(t('common.back'))}</a>
+    <h1 class="page-title">${esc(t('new.title'))}</h1><p class="lead">${esc(t('new.lead'))}</p>
+    <form class="card" id="nform" novalidate>
+      <fieldset class="radios"><legend>${esc(t('new.record_kind'))}</legend>
+        <label class="check"><input type="radio" name="record_type" value="complaint" checked><span>${esc(t('dash.type_complaint'))}</span></label>
+        <label class="check"><input type="radio" name="record_type" value="crime_record"><span>${esc(t('new.existing_record'))}</span></label></fieldset>
+      <div id="fir-box" hidden><div class="grid2">${field('fir_no', 'f.fir_no', `<input id="fir_no" name="fir_no" maxlength="30">`, { required: true })}${field('fir_year', 'f.fir_year', `<input id="fir_year" name="fir_year" inputmode="numeric" maxlength="4" value="${new Date().getFullYear()}">`)}</div></div>
+      ${detailFields({ localities: meta.localities, staff: true, groups: { general, criminal: meta.criminal_categories } })}
+      <div class="field" id="f-bns_input"><label for="bns_input">${esc(t('bns.field_label'))}</label>
+        <div class="row gap"><input id="bns_input" inputmode="search" autocomplete="off" placeholder="${esc(t('bns.search_ph'))}"><button type="button" class="btn outline" id="bns_open">🔎 ${esc(t('bns.search'))}</button></div>
+        <div class="help">${esc(t('bns.field_help'))}</div><div id="bns-chosen"></div><div class="ferr" role="alert"></div></div>
+      ${field('assigned_to', 'dash.assigned', `<select id="assigned_to" name="assigned_to"><option value="">${esc(t('detail.unassigned'))}</option>${meta.officers.map((o) => opt(o.id, `${o.full_name} (${t('rank.' + o.rank)})`, '')).join('')}</select>`)}
+      <p class="notice">${esc(t('new.notice'))}</p>
+      <button class="btn big primary" type="submit">${esc(t('new.submit'))}</button></form>`;
+  const form = $('#nform', root);
+  $$('[name=record_type]', form).forEach((r) => r.addEventListener('change', () => { $('#fir-box', form).hidden = form.record_type.value !== 'crime_record'; }));
+  const draw = () => {
+    keep.bns = chosen;
+    $('#bns-chosen', form).innerHTML = chosen ? `${bns.chipHtml(chosen)}<button type="button" class="link" id="bns-x">${esc(t('bns.clear'))}</button>` : '';
+    $('#bns-x', form)?.addEventListener('click', () => { chosen = null; $('#bns_input', form).value = ''; draw(); });
+  };
+  draw();
+  const open = (initial, onClose) => bns.openBnsLookup({ initial, onClose, onSelect: (b) => { chosen = b; $('#bns_input', form).value = b.section; draw(); } });
+  $('#bns_open', form).addEventListener('click', () => open($('#bns_input', form).value));
+  let pop = false;
+  // Typing a section number (or part of it) opens the pop-up with matching sections.
+  $('#bns_input', form).addEventListener('input', (e) => {
+    if (chosen) { chosen = null; draw(); }
+    const v = e.target.value.trim();
+    if (v && !pop) { pop = true; open(v, () => { pop = false; }); }
+  });
+  const getFiles = wireFiles(form, meta.max_files, meta.max_file_mb);
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault(); clearErrors(form);
+    const btn = $('button[type=submit]', form); busy(btn, true);
+    try {
+      const fd = new FormData(form);
+      fd.delete('files'); fd.set('incident_at', new Date($('#incident_at', form).value).toISOString());
+      if (chosen) fd.set('bns_section', chosen.section); else fd.delete('bns_section');
+      fd.set('lang', document.documentElement.lang);
+      getFiles().forEach((f) => fd.append('files', f));
+      const r = await api('/staff/complaints', { method: 'POST', form: fd });
+      toast(t('new.done') + ' ' + r.reference); location.hash = '#/c/' + r.id;
+    } catch (e) { showFormError(form, e); }
+    busy(btn, false);
+  });
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="Maharashtra Police logo placeholder">
+  <!-- PLACEHOLDER – NOT THE OFFICIAL EMBLEM. Replace this file with the official Maharashtra Police logo (same file name, or edit LOGO_URL in public/js/app.js). -->
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d3a70"/><stop offset="1" stop-color="#0d1e3d"/></linearGradient></defs>
+  <circle cx="100" cy="100" r="96" fill="#f4b400" stroke="#0d1e3d" stroke-width="4"/>
+  <circle cx="100" cy="100" r="84" fill="url(#g)"/>
+  <path d="M100 38 L152 58 V100 C152 128 130 148 100 160 C70 148 48 128 48 100 V58 Z" fill="#fff" stroke="#f4b400" stroke-width="4"/>
+  <polygon points="100,62 108,86 134,86 113,101 121,126 100,111 79,126 87,101 66,86 92,86" fill="#14284b"/>
+  <rect x="26" y="150" width="148" height="30" rx="6" fill="#d93025"/>
+  <text x="100" y="171" text-anchor="middle" font-family="Arial,Helvetica,sans-serif" font-weight="700" font-size="17" fill="#fff">LOGO PLACEHOLDER</text>
+</svg>
