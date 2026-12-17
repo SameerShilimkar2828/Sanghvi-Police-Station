@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: sanghvi-police-complaints
+    runtime: docker
+    plan: starter          # a persistent disk requires a paid plan
+    healthCheckPath: /api/public/config
+    disk:
+      name: sps-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /data/sanghvi.db
+      - key: TRUST_PROXY
+        value: "1"
+      - key: OTP_MODE
+        value: demo
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: spi
+      - key: ADMIN_PASSWORD
+        sync: false        # Render asks you for this value when you create the service

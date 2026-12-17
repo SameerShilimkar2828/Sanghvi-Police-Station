@@ -1,0 +1,8 @@
+node_modules/
+data/*.db
+data/*.db-*
+data/FIRST_RUN_CREDENTIALS.txt
+.env
+mobile/node_modules/
+mobile/android/
+mobile/ios/

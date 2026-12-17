@@ -1,0 +1,24 @@
+{
+  "name": "sanghvi-police-complaints",
+  "version": "1.0.0",
+  "description": "Complaint management PWA for Sanghvi Police Station, Pimpri-Chinchwad (record-keeping tool)",
+  "main": "server/index.js",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "demo": "SEED_DEMO=1 node server/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "bcryptjs": "^3.0.0",
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.0.0",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.0",
+    "multer": "^2.5.0"
+  }
+}
