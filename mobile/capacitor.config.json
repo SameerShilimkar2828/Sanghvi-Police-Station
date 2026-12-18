@@ -1,0 +1,11 @@
+{
+  "appId": "in.sanghvi.police.complaints",
+  "appName": "Sanghvi Police",
+  "webDir": "www",
+  "server": {
+    "url": "https://REPLACE-WITH-YOUR-DEPLOYED-HTTPS-URL",
+    "cleartext": false
+  },
+  "android": { "allowMixedContent": false },
+  "ios": { "contentInset": "always" }
+}
