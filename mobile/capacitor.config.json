@@ -3,7 +3,7 @@
   "appName": "Sanghvi Police",
   "webDir": "www",
   "server": {
-    "url": "https://REPLACE-WITH-YOUR-DEPLOYED-HTTPS-URL",
+    "url": "https://sanghvi-police-complaints.onrender.com",
     "cleartext": false
   },
   "android": { "allowMixedContent": false },
